@@ -6,6 +6,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). This log also se
 
 ## [Unreleased]
 
+### Changed (2026-09-22 — CLAUDE.md renamed to AGENTS.md)
+
+- `CLAUDE.md` → `AGENTS.md`, following Claude Code's move to the AGENTS.md convention.
+
 ### Fixed (2026-07-02 — wiki `.gitignore` never actually matched, code graph wired up)
 
 The research wiki dropped its `.wiki` submodule on 2026-06-04 (`7d61672`) in favour of a plain Syncthing-synced `deeplogger.wiki/` folder, but `.gitignore` still had the old submodule-era pattern `.wiki/` — which only matches a directory literally named `.wiki`, not one ending in `.wiki`. The wiki had been showing as untracked ever since. Fixed to `*.wiki/` (+ `.codebase-memory`, added below).
