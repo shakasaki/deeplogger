@@ -321,3 +321,240 @@ def test_borehole_log_to_zarr_multilevel(atv_las: Path, tmp_path: Path):
     assert attrs["n_levels"] == 2
     assert levels[0].shape == (2, 3)
     assert levels[1].shape == (1, 3)
+
+
+# --- OTV null sentinels -------------------------------------------------------
+
+
+def test_read_las_data_otv_null_row_is_white(tmp_path: Path):
+    """A row of null sentinels cannot cast to uint8; it should read as white."""
+    p = tmp_path / "null_otv.las"
+    rows = (
+        "   1.93667,131.120.46,135.117.46,140.124.39\n"
+        "   1.94100,  -99999.0,  -99999.0,  -99999.0\n"
+    )
+    p.write_text(_HEADER + rows, encoding="utf-8")
+    depth, data = read_las_data(p)
+    assert data.shape == (2, 3, 3)
+    assert data[0, 0].tolist() == [131, 120, 46]
+    assert data[1].tolist() == [[255, 255, 255]] * 3
+    assert depth == pytest.approx([1.93667, 1.94100])
+
+
+def test_read_las_header_otv_starting_with_null_row(tmp_path: Path):
+    """An OTV log opening on a null row must still be classified as OTV."""
+    p = tmp_path / "null_first_otv.las"
+    rows = (
+        "   1.93667,  -99999.0,  -99999.0,  -99999.0\n"
+        "   1.94100,131.120.46,135.117.46,140.124.39\n"
+    )
+    p.write_text(_HEADER + rows, encoding="utf-8")
+    h = read_las_header(p)
+    assert h.data_type is DataType.OTV
+    assert h.n_azimuth == 3
+
+
+# --- LAS 2.0 ------------------------------------------------------------------
+
+# A LAS 2.0 curve export: `~A` marker, no DLM mnemonic, whitespace-padded
+# fields, CRLF endings. Written as bytes so the line endings are explicit.
+_LAS2_SINGLE = (
+    "#------------------------------------------------------------\r\n"
+    "~VERSION INFORMATION\r\n"
+    " VERS.               2.0  :CWLS LOG ASCII STANDARD - VERSION 2.0\r\n"
+    " WRAP.                NO  :ONE LINE PER DEPTH STEP\r\n"
+    "~WELL INFORMATION\r\n"
+    " STRT.M         0.925400  :FIRST INDEX VALUE\r\n"
+    " STOP.M          294.816  :LAST INDEX VALUE\r\n"
+    " STEP.M          0.00000  :STEP\r\n"
+    " NULL.            -99999  :NULL VALUE\r\n"
+    "~CURVE INFORMATION\r\n"
+    " DEPT.M                   :DEPTH\r\n"
+    " AZIMUTH.DEG              :Azimuth\r\n"
+    "~PARAMETER INFORMATION\r\n"
+    "~OTHER\r\n"
+    "~A   DEPT[M]     AZIMUTH\r\n"
+    "    0.925400    -99999.0\r\n"
+    "    0.927500      12.50\r\n"
+    "    0.929600      13.25\r\n"
+)
+
+_LAS2_MULTI = _LAS2_SINGLE.replace(
+    " AZIMUTH.DEG              :Azimuth\r\n",
+    " AZIMUTH.DEG              :Azimuth\r\n TILT.DEG                 :Tilt\r\n",
+).replace(
+    "~A   DEPT[M]     AZIMUTH\r\n"
+    "    0.925400    -99999.0\r\n"
+    "    0.927500      12.50\r\n"
+    "    0.929600      13.25\r\n",
+    "~A   DEPT[M]     AZIMUTH        TILT\r\n"
+    "    0.925400    -99999.0    -99999.0\r\n"
+    "    0.927500      12.50      45.25\r\n"
+    "    0.929600      13.25      45.50\r\n",
+)
+
+
+@pytest.fixture
+def las2_single(tmp_path: Path) -> Path:
+    """A LAS 2.0 curve file with one value column (DEPT + AZIMUTH)."""
+    p = tmp_path / "curve2.las"
+    p.write_bytes(_LAS2_SINGLE.encode("utf-8"))
+    return p
+
+
+@pytest.fixture
+def las2_multi(tmp_path: Path) -> Path:
+    """A LAS 2.0 curve file with two value columns (DEPT + AZIMUTH + TILT)."""
+    p = tmp_path / "curve2_multi.las"
+    p.write_bytes(_LAS2_MULTI.encode("utf-8"))
+    return p
+
+
+def test_read_las_header_v2(las2_single: Path):
+    """A LAS 2.0 `~A` file should be detected, with whitespace as the delimiter."""
+    h = read_las_header(las2_single)
+    assert h.version == "2.0"
+    assert h.delimiter == " "
+    assert h.data_type is DataType.ATV
+    assert h.n_azimuth == 1
+    assert h.curves == ["DEPT", "AZIMUTH"]
+    assert h.start_depth == pytest.approx(0.9254)
+    assert h.stop_depth == pytest.approx(294.816)
+    assert h.null_value == pytest.approx(-99999.0)
+    assert h.first_data_line == 15   # the LF-line holding "~A"
+
+
+def test_read_las_data_v2(las2_single: Path):
+    """A single-curve LAS 2.0 file should read with nulls mapped to NaN."""
+    depth, data = read_las_data(las2_single)
+    assert depth == pytest.approx([0.9254, 0.9275, 0.9296])
+    assert data.shape == (3, 1)
+    assert data.dtype == np.float32
+    assert np.isnan(data[0, 0])          # exercises the read-only polars buffer
+    assert data[1, 0] == pytest.approx(12.50)
+    assert data[2, 0] == pytest.approx(13.25)
+
+
+def test_read_las_data_v2_row_slice(las2_single: Path):
+    """row_slice should index the same rows as a full LAS 2.0 read."""
+    depth_all, data_all = read_las_data(las2_single)
+    depth, data = read_las_data(las2_single, row_slice=(1, 3))
+    assert depth == pytest.approx(depth_all[1:3])
+    np.testing.assert_allclose(data, data_all[1:3])
+
+
+def test_read_las_data_v2_multiple_curves(las2_multi: Path):
+    """A multi-curve LAS 2.0 file should expose one column per curve."""
+    h = read_las_header(las2_multi)
+    assert h.n_azimuth == 2
+    assert h.curves == ["DEPT", "AZIMUTH", "TILT"]
+    depth, data = read_las_data(las2_multi, header=h)
+    assert data.shape == (3, 2)
+    assert data[1].tolist() == pytest.approx([12.50, 45.25])
+    assert data[2].tolist() == pytest.approx([13.25, 45.50])
+
+
+def test_borehole_log_v2_depth_mapping(las2_single: Path):
+    """BoreholeLog coordinate mapping should work on a LAS 2.0 curve file."""
+    log = BoreholeLog.open(las2_single)
+    assert log.n_rows == 3
+    assert log.depth_vector == pytest.approx([0.9254, 0.9275, 0.9296])
+    assert log.depth_to_row(0.9296) == 2
+    assert log.row_to_depth(1) == pytest.approx(0.9275)
+
+
+# A depth-only LAS 2.0 export: ~CURVE INFORMATION declares nothing but DEPT, so
+# the data section has one column and no image. These exist in the GTB deposit.
+_LAS2_DEPTH_ONLY = (
+    "~VERSION INFORMATION\r\n"
+    " VERS.               2.0  :CWLS LOG ASCII STANDARD - VERSION 2.0\r\n"
+    " WRAP.                NO  :ONE LINE PER DEPTH STEP\r\n"
+    "~WELL INFORMATION\r\n"
+    " STRT.M         -1.84390  :FIRST INDEX VALUE\r\n"
+    " STOP.M          297.822  :LAST INDEX VALUE\r\n"
+    " STEP.M          0.00000  :STEP\r\n"
+    " NULL.            -99999  :NULL VALUE\r\n"
+    "~CURVE INFORMATION\r\n"
+    " DEPT.M                   :DEPTH\r\n"
+    "~A   DEPT[M]\r\n"
+    "    -1.84390\r\n"
+    "    -1.83970\r\n"
+    "    -1.83550\r\n"
+)
+
+
+def test_read_las_depth_only_export(tmp_path: Path):
+    """A depth-only LAS file should read as zero value columns, not raise."""
+    p = tmp_path / "depth_only.las"
+    p.write_bytes(_LAS2_DEPTH_ONLY.encode("utf-8"))
+    h = read_las_header(p)
+    assert h.version == "2.0"
+    assert h.curves == ["DEPT"]
+    assert h.n_azimuth == 0
+    depth, data = read_las_data(p, header=h)
+    assert depth == pytest.approx([-1.84390, -1.83970, -1.83550])
+    assert data.shape == (3, 0)
+
+
+# --- mixed line endings in the LAS 3.0 header ---------------------------------
+
+# WellCAD writes the ~LOG_DEFINITION block (one line per azimuth) with bare-CR
+# endings while the rest of the header uses CRLF. first_data_line must be the
+# LF-line count, because that is what polars' skip_rows consumes; counting
+# universal newlines instead silently drops n_azimuth rows from the log.
+_MIXED_EOL = (
+    "#------------------------------------------------------------\r\n"   # LF 1
+    "~VERSION INFORMATION\r\n"                                          # LF 2
+    " VERS.               3.0  :CWLS LOG ASCII STANDARD - VERSION 3.0\r\n"  # 3
+    " WRAP.                NO  :ONE LINE PER DEPTH STEP\r\n"             # LF 4
+    " DLM.              COMMA  :DELIMITER\r\n"                          # LF 5
+    "~WELL INFORMATION\r\n"                                            # LF 6
+    " STRT.M          1.00000  :FIRST INDEX VALUE\r\n"                  # LF 7
+    " STOP.M          2.00000  :LAST INDEX VALUE\r\n"                   # LF 8
+    " STEP.M          0.00000  :STEP\r\n"                               # LF 9
+    " NULL.            -99999  :NULL VALUE\r\n"                         # LF 10
+    "~LOG_DEFINITION\r"                                                # \
+    " DEPTH.M                  :Depth      {F}\r"                       #  > all one
+    " AMPLITUDE-HS[1].         :Amplitude-HS      {AF;0.0}\r"           #  > LF line
+    " AMPLITUDE-HS[2].         :Amplitude-HS      {AF;1.0}\r"           #  > (11)
+    " AMPLITUDE-HS[3].         :Amplitude-HS      {AF;2.0}\r"           # /
+    "~LOG_DATA | LOG_DEFINITION\r\n"                                   # LF 11
+    "   1.00000,   10.00,   11.00,   12.00\n"
+    "   1.50000,   20.00,   21.00,   22.00\n"
+)
+
+
+@pytest.fixture
+def mixed_eol_las(tmp_path: Path) -> Path:
+    """A LAS 3.0 file whose ~LOG_DEFINITION block uses bare-CR endings."""
+    p = tmp_path / "mixed_eol.las"
+    p.write_bytes(_MIXED_EOL.encode("utf-8"))
+    return p
+
+
+def test_mixed_eol_first_data_line_counts_lf(mixed_eol_las: Path):
+    """first_data_line must count LF lines, not universal newlines."""
+    h = read_las_header(mixed_eol_las)
+    assert h.version == "3.0"
+    universal = next(
+        i for i, line in enumerate(_MIXED_EOL.splitlines(), start=1)
+        if line.strip().startswith("~LOG_DATA")
+    )
+    assert universal == 16          # what universal-newline counting would give
+    assert h.first_data_line == 11  # LF lines, which is what polars consumes
+
+
+def test_mixed_eol_reads_from_the_true_first_row(mixed_eol_las: Path):
+    """Row 0 must be the row right after the marker, with no rows dropped."""
+    depth, data = read_las_data(mixed_eol_las)
+    assert depth == pytest.approx([1.0, 1.5])
+    assert data.shape == (2, 3)
+    assert data[0].tolist() == pytest.approx([10.0, 11.0, 12.0])
+
+
+def test_mixed_eol_curves_parsed_through_bare_cr(mixed_eol_las: Path):
+    """Bare-CR-separated ~LOG_DEFINITION entries should each yield a mnemonic."""
+    h = read_las_header(mixed_eol_las)
+    assert h.curves == [
+        "DEPTH", "AMPLITUDE-HS[1]", "AMPLITUDE-HS[2]", "AMPLITUDE-HS[3]"
+    ]

@@ -203,16 +203,25 @@ print(files)
 # In[ ]:
 
 
-from deeplogger.importLASv3 import *
+from deeplogger.log_io import open_log
 from deeplogger.image_processing import *
-file_name = files[8]
-depth_subset= get_depth_only(file_name=files[8],
-               data_path=path_to_data)
 
-depth_subset, data_subset, index = get_data_subset_from_depth_range(file_name=files[8],
-                                                                    data_path=path_to_data,
-                                                                    data_type='otv',
-                                                                    depth_range=[118, 120])
+
+def _read_range(log, depth_range):
+    """Read the rows of ``log`` whose depth falls inside ``depth_range``."""
+    depth = log.depth_vector
+    rows = np.where((depth >= min(depth_range)) & (depth <= max(depth_range)))[0]
+    d, data = log.read(row_slice=(int(rows[0]), int(rows[-1]) + 1))
+    if data.dtype == np.float32:
+        data = np.where(np.isnan(data), -99999.0, data)  # downstream expects the sentinel
+    return d, data
+
+
+file_name = files[8]
+log_otv = open_log(path_to_data + file_name)
+depth_subset = log_otv.depth_vector
+
+depth_subset, data_subset = _read_range(log_otv, [118, 120])
 data_subset = replace_empty_measurements(data_subset, 0)
 
 
@@ -220,14 +229,11 @@ data_subset = replace_empty_measurements(data_subset, 0)
 
 
 #import the data and select a range of depth (amplitude)
-file_atv_am =files[9]
-depth_subset_ATV_am= get_depth_only(file_name=file_atv_am, #you can also just put the number of the data location in the files list, which is "files[10]" for the amplitude MB3 and "files[5]" for the travel time MB3
-               data_path=path_to_data)
+file_atv_am = files[9]
+log_atv = open_log(path_to_data + file_atv_am)  # you can also just put the number of the data location in the files list, which is "files[10]" for the amplitude MB3 and "files[5]" for the travel time MB3
+depth_subset_ATV_am = log_atv.depth_vector
 
-depth_subset_ATV_am, data_subset_ATV_am, index = get_data_subset_from_depth_range(file_name=file_atv_am,
-                                                                    data_path=path_to_data,
-                                                                    data_type='atv',
-                                                                    depth_range=[118, 120])
+depth_subset_ATV_am, data_subset_ATV_am = _read_range(log_atv, [118, 120])
 #take-off the zero values within the data subset
 data_subset_ATV_am = replace_empty_measurements(data_subset_ATV_am, 0)
 
@@ -250,10 +256,7 @@ label = get_label(azimuth=60,
 
 
 #depth correction applied to the OTV data
-depth_subset, data_subset, index = get_data_subset_from_depth_range(file_name=files[8],
-                                                                    data_path=path_to_data,
-                                                                    data_type='otv',
-                                                                    depth_range=[118.5, 120.5])
+depth_subset, data_subset = _read_range(log_otv, [118.5, 120.5])
 # tries plot with the filtered ATV image (SVD)
 data_subset_svd_am = data_subset_svd_am, svd_decomp_am = remove_svd(data_subset_ATV_am, low_s=0, high_s=2)
 

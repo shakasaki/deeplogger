@@ -7,7 +7,7 @@ shown when the viewer was started with no arguments.
 Entry points
 ------------
 Browse / Label
-    Opens a ``.las`` or ``.zarr`` file in the :class:`LogViewer`.
+    Opens a ``.las``, ``.dlis`` or ``.zarr`` file in the :class:`LogViewer`.
     From there the user can scroll the log, apply SVD destriping, open
     a depth window in napari for labelling, and run inference.
 
@@ -69,7 +69,7 @@ class Launcher(QtWidgets.QDialog):
 
         browse_btn = self._make_btn(
             "Browse / Label",
-            "Open a LAS or zarr log.\n"
+            "Open a LAS, DLIS or zarr log.\n"
             "Scroll, destripe (SVD), label windows in napari, run inference.",
             self._on_browse,
         )
@@ -104,7 +104,7 @@ class Launcher(QtWidgets.QDialog):
             self,
             "Open borehole log",
             str(Path.home()),
-            "Borehole logs (*.las *.zarr);;All files (*)",
+            "Borehole logs (*.las *.dlis *.zarr);;All files (*)",
         )
         if not path:
             return

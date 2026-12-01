@@ -1,8 +1,10 @@
 import pandas as pd
 import torch as pt
+import matplotlib.pyplot as plt
+import numpy as np
 from deeplogger import DATA_DIR, OUTPUT_DIR
 from deeplogger.common_helpers import create_directory
-from deeplogger.importLASv3 import *
+from deeplogger.las_reader import BoreholeLog
 from deeplogger.image_processing import *
 from skimage.transform import resize
 import os
@@ -50,7 +52,8 @@ data_type = selected_data_type
 path_to_data = path_to_folders + os.sep
 
 # Them, we define the depth vector and the first data line of the file, the depth resolution and the number of snippets
-depth_vector, first_dataline = get_depth_only(file_name=Las_file_name, data_path=path_to_data)
+log = BoreholeLog.open(path_to_data + Las_file_name)
+depth_vector = log.depth_vector
 shifted_depth_vector = depth_vector - current_depth_correction
 
 # Skip first part
@@ -70,13 +73,14 @@ file_name = Las_file_name
 for index, depth_subset in enumerate(corrected_depth_matrix):
     # define the parameters to get the data_subset for the current range
     depth_range = [depth_subset.min(), depth_subset.max()]
-    data_subset, depth_index = get_data_subset_from_depth_range(
-        file_name=file_name,
-        data_path=path_to_data,
-        depth=corrected_depth_vector,
-        data_type=selected_data_type,
-        depth_range=depth_range
-    )
+    rows = np.where(
+        (corrected_depth_vector >= depth_range[0])
+        & (corrected_depth_vector <= depth_range[1])
+    )[0]
+    _snippet_depth, data_subset = log.read(row_slice=(int(rows[0]), int(rows[-1]) + 1))
+    if data_subset.dtype == np.float32:
+        # The reader maps the LAS null sentinel to NaN; downstream expects -99999.
+        data_subset = np.where(np.isnan(data_subset), -99999.0, data_subset)
     # # For the 'otv' data type, the azimuthal is not the same for all the boreholes, so we need to resize the data to have the same number of azimuth values for all the boreholes, namely 360
     # if data_subset.shape[1] != 360:
     #     data_subset = resize(data_subset, (data_subset.shape[0], azimuth_values),

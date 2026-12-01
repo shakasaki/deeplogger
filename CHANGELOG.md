@@ -6,6 +6,230 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). This log also se
 
 ## [Unreleased]
 
+### Changed (2026-12-01 — legacy reader retired, extension dispatch, viewer LOD confirmed)
+
+- **Removed `deeplogger/importLASv3.py`** (legacy pandas LAS reader). It dropped
+  the first data row of every log (`get_first_data_linenumber` returned
+  `marker_line + 1`, and `pd.read_csv(skiprows=...)` then skipped the marker *and*
+  that row — verified 15/15 by `scripts/check_readers.py` check 2) and could not
+  read LAS 2.0 at all. Callers migrated to `las_reader` / `log_io`:
+  `preparation/prepare_Bedretto_data_with_automatic_labels.py`,
+  `preparation/prepare_data_for_single_borehole_without_labels.py`,
+  `preparation/check_labels.py`, `test/exploratory_labelling.py`,
+  `notebooks/0_Exploratory_Notebooks/02_Plot_labels_and_data.py`, and five
+  notebooks (scripted, compile-verified migration; the two notebooks that were
+  already unopenable — `04_Data_generation_simulation.ipynb` and
+  `02_Loop_create_tensor_labels.ipynb`, both carrying unresolved git conflict
+  markers committed at `init repo` — were left untouched and still name the
+  retired module). Three preparation scripts were also missing
+  `import matplotlib.pyplot as plt` despite plotting; added while migrating.
+  - **Consequence:** the legacy subset helper mixed a *line number* with a
+    *vector index* (`start_row = first_dataline + min(index_into_trimmed_vector)`),
+    so preparation output was misaligned by the trimmed-row count. The migrated
+    scripts read the correct rows; existing `Bedretto_Output*` bundles therefore
+    no longer match a fresh run. Covered by the deferred regeneration item.
+- **Added `deeplogger/log_io.py`** with `open_log(path, diameter=None)`: picks the
+  reader by file extension (`.las` → polars `las_reader`, `.dlis` → dlisio
+  `dlis_reader`) and returns either `BoreholeLog` or `DlisBoreholeLog`, which
+  share one interface. This is the single entry point callers should use;
+  polars remains the LAS engine (the retired pandas path was both slower and
+  wrong). 7 tests in `test/test_log_io.py`.
+- **`.dlis` now opens in the GUI.** `viewer.open_viewer` dispatches through
+  `open_log`, and the launcher's file dialog offers `*.dlis`. Because the
+  pyramid, viewer, labeler and label rasteriser all assume depth increases with
+  the row index while WellCAD DLIS frames are `DECREASING`, `DlisBoreholeLog.to_zarr`
+  now flips up-pass logs to depth-ascending **at the cache boundary** (the
+  readers themselves stay faithful to file order) and keeps the source
+  direction in the store's `direction` attribute. Caches built before this
+  change are descending and now raise a clear "rebuild the cache" error instead
+  of displaying inverted. Verified end-to-end headless on the real 141k-row MB1
+  amplitude DLIS: dispatch → 8-level pyramid → viewer.
+- **Viewer memory behaviour confirmed, and one eager load removed.** The
+  windowed + level-of-detail design was already baked in: on every range change
+  `_refresh` picks a level via `select_pyramid_level(visible_rows, viewport_px,
+  n_levels)` and reads only `levels[level][lr0:lr1]` from the lazy zarr store, so
+  zooming out never holds the full log and never displays more rows than there
+  are pixels. Measured on the MB1 DLIS: fully zoomed out (293.7 m) loads level 7
+  = 1101 rows of 140971; a 0.2 m window loads 96 rows at level 0. (The sibling
+  `georadar-data-processing` repo decimates both axes by stride; here azimuth is
+  pinned at ≤ 900 columns ≈ display width, so depth-only decimation suffices.)
+  The one exception was `LogViewer.__init__` materialising level 0 into
+  `self._raw` for the SVD control — a multi-gigabyte allocation on every open.
+  `_raw` is now a lazy property, so the full log is read only when the user
+  actually turns on SVD destriping (inherently a whole-log operation).
+  8 headless tests in `test/test_viewer.py` pin all of this with recording
+  stand-ins for the lazy arrays.
+- Tests: 105 → **120 passing** (`test_las_reader` 44, `test_dlis_reader` 23,
+  `test_log_io` 7, `test_viewer` 8, `test_config` 6, `test_pyramid` 32).
+
+### Fixed (2026-11-30 — LAS reader: LAS 2.0 support, plus two silent data-loss bugs)
+
+- **LAS 2.0 support.** `read_las_header` / `read_las_data` now accept LAS 2.0 as
+  well as 3.0. The revision is detected from the data-section marker
+  (`~LOG_DATA` for 3.0, `~A` for 2.0) rather than from `VERS`, which is the more
+  reliable signal. LAS 2.0 has no `DLM` mnemonic and pads fields with arbitrary
+  runs of spaces, which polars cannot express as a single-character separator, so
+  those sections are re-joined on single spaces and parsed from memory
+  (`_read_whitespace_frame`); they are curve-sized (≤ 5 MB here), while the
+  comma-delimited LAS 3.0 image logs keep streaming straight through polars.
+  `LasHeader` gains `curves` — the value-column mnemonics from
+  `~CURVE INFORMATION` (2.0) or `~LOG_DEFINITION` (3.0) — so a multi-curve file's
+  columns are identifiable. For a curve file `n_azimuth` reads as "number of
+  value columns" and `data_type` is ATV. This makes all 61 curve files in the GTB
+  deposit readable for the first time.
+- **BUG (pre-existing, silent data loss): the first `n_azimuth` rows of every
+  LAS 3.0 log were dropped.** WellCAD writes the `~LOG_DEFINITION` block — one
+  line per azimuth column — with **bare-CR** line endings, while the rest of the
+  header is CRLF. `read_las_header` counted lines with Python's universal-newline
+  iteration (which splits on `\r`), but `read_las_data` feeds that count to
+  `pl.read_csv(skip_rows=...)`, which splits on `\n` only. The two disagreed by
+  exactly the number of `~LOG_DEFINITION` lines, i.e. by `n_azimuth`. Measured on
+  `MB7_ATV_unknown.las`: `first_data_line` 471 against a true LF-line of 111, so
+  reading began 360 rows late at depth 3.07817 instead of 1.57816 — 720 rows on
+  `MB7_OTV_unknown.las`, 900 on `ST1_OTV_20200815.las`. Because `depth` and
+  `data` were offset *together*, `depth_to_row` / `row_to_depth` still
+  round-tripped and nothing raised: the top 0.75–1.5 m of every log was simply
+  absent and `n_rows` under-reported by the same amount. Fixed by opening with
+  `newline="\n"` so the recorded line numbers are LF-lines, while still splitting
+  each LF-line on `\r` internally so the bare-CR `~LOG_DEFINITION` entries parse
+  individually. Verified: for all 15 `Bedretto_Input_HS` logs plus 5 LAS 2.0
+  files, row 0 now equals the first row after the marker (0/20 mismatches), and
+  `MB7_ATV_unknown.las` spans its full declared `STRT`→`STOP`
+  (1.57816 → 100.382, 23714 rows).
+  - **Reproducibility note:** this shifts every LAS 3.0 row index by
+    +`n_azimuth`. Existing `.pt` `[image, mask]` bundles were built
+    self-consistently under the old offset, so they remain internally valid but
+    no longer correspond to row 0 of the source log. Regenerate anything indexed
+    by absolute row.
+- **BUG (pre-existing): `read_las_data` raised on OTV logs containing null
+  rows.** `_read_otv_data` cast every cell to `UInt8`, so the `-99999.0`
+  sentinel that OTV logs write for rows the camera did not acquire raised
+  `InvalidOperationError` — `MB7_OTV_unknown.las` could not be read at all. Cells
+  that are not a full `R.G.B` triplet are now detected structurally (a missing
+  second or third part) and mapped to white `(255, 255, 255)`, matching how
+  `dlis_reader` surfaces an absent OTV sample; a `uint8` image cannot carry NaN.
+- **BUG (latent, exposed by LAS 2.0): null masking raised on single-curve
+  files.** A one-value-column polars frame comes back from `to_numpy()` as a
+  zero-copy **read-only** view of its Arrow buffer, so
+  `data[data == null] = np.nan` in `_read_atv_data` raised
+  `ValueError: assignment destination is read-only`. Unreachable until
+  single-column LAS 2.0 curve files could be read; multi-column frames are
+  assembled into a fresh writable array. Now copies only when the buffer is not
+  writable.
+- **Related hardening:** ATV-vs-OTV classification scans up to `_CLASSIFY_ROWS`
+  (32) data rows instead of only the first. The old single-row test misread an
+  OTV log that opens on a null row — sentinel cells hold one dot, not two — as
+  single-channel ATV.
+- **Depth-only LAS 2.0 exports are now readable.** Four files in the GTB deposit
+  (e.g. `MB1_20191211_ATV_SGAM_ETH_UP_1_Azimuth.las`, dated before the 2026
+  export batch) declare nothing but `DEPT` in `~CURVE INFORMATION`. They are
+  valid LAS with zero value columns; the reader previously raised. They now
+  parse with `n_azimuth == 0` and return an `(N, 0)` array.
+- **BUG (pre-existing, NOT fixed — legacy path): `importLASv3.py` drops the
+  first data row of every LAS 3.0 log.** `get_first_data_linenumber` returns
+  `marker_line + 1`, and `pd.read_csv(skiprows=...)` then skips the marker *and*
+  the first data row. Unlike polars, pandas splits on bare CR, so the legacy
+  reader does **not** suffer the 360-row drop — its only error is the off-by-one.
+  Measured by `scripts/check_readers.py` check 2 on all 15 `Bedretto_Input_HS`
+  logs: legacy row-0 depth is exactly one STEP deeper than the true first row on
+  15/15 files. Left as-is because notebooks and preparation scripts depend on it
+  and its output is self-consistent; flagged in TODO.
+- **`scripts/check_readers.py`** — re-runnable cross-check harness for the three
+  readers (legacy pandas, modern polars, dlisio): wrapper-losslessness against
+  raw dlisio, the LAS 3.0 row-offset audit against an independent ground truth,
+  the LAS 2.0 path against `np.loadtxt`, a DLIS→LAS 3.0→`las_reader` bitwise
+  round-trip, the same-run depth-axis residual, a per-run format inventory, and
+  the azimuth-reference rolls. Results on this machine: checks 1–5 and 7 all
+  clean; check 3 61/61 files agree with `np.loadtxt` (worst 1.2e-4, float32
+  rounding); check 2 new reader 0/15 wrong vs legacy 15/15.
+- Tests: `test/test_las_reader.py` 33 → 43. New coverage for LAS 2.0
+  header/data/row-slice/multi-curve/depth-mapping, OTV null rows, null-first OTV
+  classification, and a bare-CR mixed-line-ending fixture that pins
+  `first_data_line` to the LF count (11) against the universal-newline count
+  (16). Suite **104 passing** (`test_las_reader`, `test_dlis_reader`,
+  `test_config`, `test_pyramid`).
+
+### Added (2026-11-30 — DLIS reader, and what comparing it against LAS revealed)
+
+- **`deeplogger/dlis_reader.py`** — RP66 v1 reader built on `dlisio`, mirroring
+  `las_reader`'s public contract (`DlisHeader` / `read_dlis_header` /
+  `read_dlis_data` / `DlisBoreholeLog`, same `(depth, data)` return shapes) so a
+  DLIS log can feed the same pyramid cache, dataloader and viewer. 23 tests in
+  `test/test_dlis_reader.py`. Dependency floor is **`dlisio>=1.0`**: the 1.0
+  release replaced `dlis.file()` and `channel[start:stop]` slicing with
+  `dlis.load()` and `Frame.curves()`, and this reader uses the new API.
+- **Why it was needed.** The GTB logging deposit
+  (`~/DATA/Bedretto varia/GTB logging data/`, 95 files) is a WellCAD export in
+  which the 2-D televiewer images went to DLIS (`ImageFloat4` for ATV
+  amplitude/travel-time, `RGB` for OTV) and only the 1-D curves went to LAS.
+  There is **no** stem present in both formats — all 33 `.dlis` are image tracks,
+  all 61 `.las` are curve tracks — so the repo previously could not read the
+  image data of any run in that deposit.
+- **`las_reader` cannot read that deposit at all.** Those curve exports are
+  **LAS 2.0** (`~A` section, whitespace-separated); `read_las_header` requires
+  the LAS 3.0 `~LOG_DATA` marker and raises `ValueError` on every one of them.
+  It only handles the Polybox `data/Bedretto_Input_HS` image logs. LAS 2.0
+  support is an open item (see TODO 2026-11-30).
+- **Methodological findings** (measured on `MB1_20191010_ATV_ETH_UP_3`, whose
+  `_Amplitude.dlis` and `_Azimuth.las` were written 11 s apart from the same
+  `.tfd` in the 2026-08-20 WellCAD batch, i.e. provably one tool run):
+  - **Depth direction differs by format.** WellCAD wrote every DLIS frame with
+    `DIRECTION = DECREASING` (an upward pass), so row 0 is the *deepest* sample.
+    All 15 `Bedretto_Input_HS` LAS image logs are depth-ascending.
+    `BoreholeLog`'s "depth increases with row index" assumption — and the
+    `np.searchsorted` in `depth_to_row` — do **not** carry over;
+    `DlisBoreholeLog.depth_to_row` is direction-aware and `to_zarr` records
+    `direction` in the zarr attrs rather than silently reordering.
+  - **Missing-data sentinel differs.** RP66 flags absent samples per channel
+    with `ABSENT-ELEMENT` (`-999.0` on the ATV image tracks, `0xFFFFFFFF` on the
+    OTV track), not the LAS `NULL` of `-99999`. dlisio does **not** mask it —
+    `read_dlis_data` maps ATV sentinels to NaN to match the LAS reader (0.1887 %
+    of the MB1 amplitude image); OTV sentinels unpack to white, since `uint8`
+    cannot hold NaN.
+  - **OTV azimuth count is the channel dimension, not a third of it.** The
+    `IMAGE` channel is `dim=[900]` of `uint32` samples each holding one packed
+    `0x00RRGGBB` pixel (observed max `16777215`), so `n_azimuth = 900`.
+    Reshaping to `(N, 300, 3)` — the obvious misreading — would scramble the
+    image. This agrees with the LAS OTV logs, which are `n_azimuth` 900/720/360.
+  - **The two formats are on different depth grids for the same run.** DLIS:
+    140971 rows, descending, nominal 1/480 m. LAS: 139949 rows, ascending,
+    ~1/500 m (WellCAD resampled; 4 distinct steps). Only **817 / 139949
+    (0.58 %)** of LAS depths land exactly on a DLIS depth. Nearest-neighbour
+    depth residual over the 293.687 m common interval: mean −18.6 µm,
+    **rms 0.87 mm, max 2.83 mm** — within one sample of either grid, so the two
+    readers agree on the depth axis, but the files are **not row-aligned**
+    (mid-log row index differs by +462). Any LAS/DLIS join must be on depth,
+    never on row index.
+  - **`Amplitude`, `-HS` and `-NM` are the same samples, azimuthally rotated.**
+    All three share an identical depth grid, and 301/301 sampled rows are an
+    exact cyclic permutation of the plain track; at each row's own best roll the
+    Pearson r is **+1.000000** (median *and* minimum). Best roll plain→HS ≈ 268°
+    (range 264–273) and plain→NM ≈ 42°, each drifting a few bins with depth —
+    the signature of tool-roll referencing (high-side vs magnetic-north), not of
+    any difference in the measurement. Consequence for interpretation: amplitude
+    values are reference-frame independent, but **the azimuth origin is not**,
+    so any fracture-azimuth or dip-azimuth number must record which track it
+    came from.
+  - **Provenance flag.** `data/Bedretto_Input_HS/CB1/CB1_ATV_centralized_20191010.las`
+    matches `MB1_20191010_ATV_ETH_UP_3_Amplitude.dlis` after a **constant** ~93°
+    azimuth roll (89–97 across 292 m, per-block r ≈ 0.99, near-identity scale
+    0.976·x + 115). A constant offset — not a depth-varying one — plus identical
+    amplitude marginals (mean 4786 vs 4785, std 2743 vs 2754) and an identical
+    depth interval is strong evidence this is the *same* tool run re-oriented to
+    a fixed azimuth reference, not a different run; it also carries light
+    processing (0.14 % of samples negative, which raw amplitudes never are). It
+    is nevertheless filed under **CB1**, not MB1. Needs confirming before the
+    two are used interchangeably.
+- **Reproduce with** `python scripts/compare_las_dlis.py --dlis-dir "<GTB dir>"
+  --variants`. Bitwise agreement *between the two readers* is asserted by
+  `test_dlis_reader.py::test_real_atv_matches_las_reader_bitwise`, which writes a
+  DLIS window out as LAS 3.0 (9 significant digits round-trips float32 exactly)
+  and requires `read_las_data` to return an identical array.
+- **Pre-existing bug found while comparing:** `read_las_data` raises
+  `InvalidOperationError` on `data/Bedretto_Input_HS/MB7/MB7_OTV_unknown.las` —
+  `_read_otv_data` casts every cell to `UInt8` with no handling for the `-99999`
+  null sentinel. Unrelated to this change and not fixed here (see TODO).
+
 ### Changed (2026-09-22 — CLAUDE.md renamed to AGENTS.md)
 
 - `CLAUDE.md` → `AGENTS.md`, following Claude Code's move to the AGENTS.md convention.

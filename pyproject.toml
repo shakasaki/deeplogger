@@ -35,6 +35,9 @@ dependencies = [
     "pooch>=1.7",
     "opencv-python>=4.8",
     "polars>=1.0",
+    # dlisio 1.0 replaced dlis.file()/channel slicing with dlis.load()/Frame.curves();
+    # deeplogger.dlis_reader needs the new API.
+    "dlisio>=1.0",
 ]
 
 [project.optional-dependencies]

@@ -1,13 +1,29 @@
-"""LAS 3.0 reader for borehole televiewer data (polars-based).
+"""LAS reader for borehole televiewer data (polars-based), LAS 3.0 and 2.0.
 
-Parses Acoustic (ATV) and Optical (OTV) Televiewer logs in the CWLS LAS 3.0
-ASCII format used by the Bedretto/VALTER datasets. This is the modern entry
-point for the GUI; the legacy pandas reader in ``importLASv3.py`` is retained
-for existing notebooks and preparation scripts.
+Parses Acoustic (ATV) and Optical (OTV) Televiewer logs in the CWLS LAS ASCII
+formats used by the Bedretto/VALTER datasets. Both revisions are supported
+because the data arrives in both:
+
+* **LAS 3.0** — the Polybox ``data/Bedretto_Input_HS`` image logs. Data-section
+  marker ``~LOG_DATA``, per-column definitions in ``~LOG_DEFINITION``, and an
+  explicit ``DLM`` delimiter (COMMA in these files).
+* **LAS 2.0** — the WellCAD 1-D curve exports (azimuth, tilt, GR, temperature).
+  Data-section marker ``~A``, curve mnemonics in ``~CURVE INFORMATION``, no
+  ``DLM`` mnemonic, and fields padded with arbitrary runs of whitespace.
+
+The revision is detected from the data-section marker rather than from ``VERS``,
+which is the more reliable of the two in practice. For a LAS 2.0 curve file the
+value columns are the curves named in ``~CURVE INFORMATION``, so ``n_azimuth``
+reads as "number of non-depth columns" and ``data_type`` is ATV.
+
+This is the reader used by the GUI, the preparation scripts and the notebooks.
+The legacy pandas reader ``importLASv3.py`` was retired on 2026-12-01: it
+skipped the first data row of every log (see CHANGELOG 2026-11-30).
 """
 
 from __future__ import annotations
 
+import io
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -20,10 +36,15 @@ from deeplogger.config import DataType
 # section. Bedretto files use COMMA; the others are supported for robustness.
 _DELIMITER_MAP = {"COMMA": ",", "SPACE": " ", "TAB": "\t"}
 
+# Number of leading data rows inspected to infer ATV vs OTV. More than one is
+# needed because an OTV log can open on a fully null row, whose cells hold the
+# sentinel rather than "R.G.B" and would be misread as single-channel ATV.
+_CLASSIFY_ROWS = 32
+
 
 @dataclass
 class LasHeader:
-    """Structured metadata parsed from a LAS 3.0 header.
+    """Structured metadata parsed from a LAS header (3.0 or 2.0).
 
     Attributes:
         start_depth: First index (depth) value in meters (STRT).
@@ -32,13 +53,25 @@ class LasHeader:
             sampling, in which case the true depth must be read from the data
             column rather than reconstructed from start/step.
         null_value: Sentinel value marking missing measurements (NULL).
-        delimiter: Field separator for the data section (decoded from DLM).
+        delimiter: Field separator for the data section. Decoded from DLM for
+            LAS 3.0; a single space for LAS 2.0, which has no DLM mnemonic and
+            is treated as arbitrary-whitespace separated.
         data_type: DataType.ATV for single-channel amplitude logs,
             DataType.OTV for three-channel optical (RGB) logs.
-        n_azimuth: Number of azimuth columns (data fields excluding depth).
+        n_azimuth: Number of value columns (data fields excluding depth). For a
+            LAS 2.0 curve file this is the number of curves, not an azimuth
+            count; it is 0 for a depth-only export.
         first_data_line: Number of leading lines to skip to reach the first
-            data row (i.e. the 1-based line number of the ~LOG_DATA marker).
+            data row — the 1-based **LF-delimited** line number of the
+            data-section marker (``~LOG_DATA`` for LAS 3.0, ``~A`` for LAS 2.0).
+            Counted on LF rather than universal newlines because that is how
+            polars splits the file; see :func:`read_las_header`.
         version: LAS format version string (VERS).
+        curves: Mnemonics of the value columns in order, read from
+            ``~CURVE INFORMATION`` (LAS 2.0) or ``~LOG_DEFINITION`` (LAS 3.0),
+            with the depth/index mnemonic first. Empty if neither section was
+            present. For a LAS 3.0 image log there is one entry per azimuth
+            column, e.g. ``AMPLITUDE-HS[1]`` … ``AMPLITUDE-HS[360]``.
     """
 
     start_depth: float
@@ -50,6 +83,7 @@ class LasHeader:
     n_azimuth: int
     first_data_line: int
     version: str
+    curves: list[str] = field(default_factory=list)
 
 
 def _parse_mnemonic_line(line: str) -> tuple[str, str] | None:
@@ -87,71 +121,131 @@ def _parse_mnemonic_line(line: str) -> tuple[str, str] | None:
     return mnem.strip(), value
 
 
-def read_las_header(path: str | Path) -> LasHeader:
-    """Parse a LAS 3.0 televiewer header without loading the data body.
+def _split_data_row(row: str, delimiter: str) -> list[str]:
+    """Split one data-section row on the header's delimiter.
 
-    Scans only the header section plus the single first data row, so it is
-    cheap even for multi-gigabyte logs. The data type and azimuth count are
-    inferred from the first data row (an RGB-packed cell such as "131.120.46"
-    contains two dots and marks an OTV log), which is more robust than relying
-    on channel names in the ~LOG_DEFINITION block.
+    A whitespace delimiter means arbitrary runs of spaces (LAS 2.0 padding),
+    which ``str.split()`` handles but ``str.split(" ")`` does not.
 
     Args:
-        path: Path to a ``.las`` file in CWLS LAS 3.0 format.
+        row: A raw data row.
+        delimiter: Field separator from :class:`LasHeader`.
+
+    Returns:
+        The row's fields, in column order.
+    """
+    return row.split() if delimiter.isspace() else row.split(delimiter)
+
+
+def read_las_header(path: str | Path) -> LasHeader:
+    """Parse a LAS televiewer header without loading the data body.
+
+    Scans only the header sections plus the first few data rows, so it is cheap
+    even for multi-gigabyte logs. The LAS revision is taken from the
+    data-section marker (``~LOG_DATA`` for 3.0, ``~A`` for 2.0), which also
+    fixes the delimiter: LAS 3.0 declares one via ``DLM``, while LAS 2.0 has no
+    such mnemonic and pads fields with arbitrary whitespace.
+
+    The data type and column count are inferred from the data rows rather than
+    from the definition section: an RGB-packed cell such as "131.120.46"
+    contains two dots and marks an OTV log. Up to ``_CLASSIFY_ROWS`` rows are
+    inspected so an OTV log that opens on a fully null row is not mistaken for
+    a single-channel ATV log.
+
+    Args:
+        path: Path to a ``.las`` file in CWLS LAS 3.0 or 2.0 format.
 
     Returns:
         A LasHeader with depth bounds, sampling step, null sentinel, delimiter,
-        inferred data type, azimuth column count, data-section offset, and
-        format version.
+        inferred data type, value column count, data-section offset, format
+        version and curve mnemonics.
 
     Raises:
         FileNotFoundError: If the file does not exist.
-        ValueError: If the ``~LOG_DATA`` marker is absent, no data row follows
-            it, the required STRT/STOP keys are missing, or the first data row
-            has no azimuth columns.
+        ValueError: If no data-section marker is present, no data row follows
+            it, the required STRT/STOP keys are missing, or the data rows have
+            no fields at all.
 
     Examples:
         >>> header = read_las_header("data/Bedretto_Input_HS/MB7/MB7_ATV_unknown.las")
-        >>> header.data_type, header.n_azimuth
-        (<DataType.ATV: 'atv'>, 360)
+        >>> header.data_type, header.n_azimuth, header.version
+        (<DataType.ATV: 'atv'>, 360, '3.0')
 
     See Also:
         read_las_data: Reads the data body these offsets point to.
-        importLASv3.get_depth_only: Legacy pandas-based reader.
+        deeplogger.log_io.open_log: Extension-based dispatch to this reader or
+            to :mod:`deeplogger.dlis_reader`.
     """
     path = Path(path)
     keys: dict[str, str] = {}
+    curves: list[str] = []
+    section = ""
     marker_line: int | None = None
-    first_data_row: str | None = None
+    is_v3 = False
+    data_rows: list[str] = []
 
-    with open(path, encoding="utf-8", errors="ignore") as f:
-        for lineno, line in enumerate(f, start=1):
-            stripped = line.strip()
-            if stripped.startswith("~LOG_DATA"):
-                marker_line = lineno
-                first_data_row = next(f, None)
+    # newline="\n" makes Python split lines exactly where polars' read_csv does.
+    # WellCAD LAS 3.0 headers mix endings: the preamble is CRLF but the
+    # ~LOG_DEFINITION block (one line per azimuth column) is bare-CR terminated,
+    # so universal-newline iteration counts n_azimuth more lines than polars
+    # sees and the data body would be entered that many rows late. Sub-lines are
+    # still split on "\r" below so those header entries remain individually
+    # parseable.
+    with open(path, encoding="utf-8", errors="ignore", newline="\n") as f:
+        for lineno, chunk in enumerate(f, start=1):
+            for sub in chunk.split("\r"):
+                stripped = sub.strip()
+                if not stripped:
+                    continue
+                if marker_line is None:
+                    if stripped.startswith(("~LOG_DATA", "~A")):
+                        marker_line = lineno
+                        is_v3 = stripped.startswith("~LOG_DATA")
+                    elif stripped.startswith("~"):
+                        section = stripped.upper()
+                    elif not stripped.startswith("#"):
+                        parsed = _parse_mnemonic_line(sub)
+                        if parsed is not None:
+                            keys[parsed[0]] = parsed[1]
+                            if section.startswith(("~CURVE", "~LOG_DEFINITION")):
+                                curves.append(parsed[0])
+                else:
+                    # Past the marker: only collecting rows to classify the log.
+                    data_rows.append(stripped)
+                    if len(data_rows) >= _CLASSIFY_ROWS:
+                        break
+            if len(data_rows) >= _CLASSIFY_ROWS:
                 break
-            if stripped and not stripped.startswith(("~", "#")):
-                parsed = _parse_mnemonic_line(line)
-                if parsed is not None:
-                    mnem, value = parsed
-                    keys[mnem] = value
 
     if marker_line is None:
-        raise ValueError(f"No '~LOG_DATA' marker found in {path}")
-    if first_data_row is None or not first_data_row.strip():
+        raise ValueError(
+            f"No '~LOG_DATA' (LAS 3.0) or '~A' (LAS 2.0) marker found in {path}"
+        )
+    if not data_rows:
         raise ValueError(f"No data rows found after the marker in {path}")
     for required in ("STRT", "STOP"):
         if required not in keys:
             raise ValueError(f"Missing required header key '{required}' in {path}")
 
-    delimiter = _DELIMITER_MAP.get(keys.get("DLM", "COMMA").upper(), ",")
-    fields = first_data_row.strip().split(delimiter)
-    if len(fields) < 2:
-        raise ValueError(f"First data row has no azimuth columns in {path}")
-    n_azimuth = len(fields) - 1
-    # An RGB-packed OTV cell ("R.G.B") has two dots; an ATV amplitude has <= 1.
-    data_type = DataType.OTV if fields[1].strip().count(".") >= 2 else DataType.ATV
+    if is_v3:
+        delimiter = _DELIMITER_MAP.get(keys.get("DLM", "COMMA").upper(), ",")
+    else:
+        delimiter = " "  # LAS 2.0 has no DLM; fields are whitespace-separated
+
+    rows = [_split_data_row(r, delimiter) for r in data_rows]
+    rows = [fields for fields in rows if fields]
+    if not rows:
+        raise ValueError(f"Data rows have no fields at all in {path}")
+    # n_azimuth is 0 for a depth-only export (a ~CURVE INFORMATION section with
+    # nothing but DEPT); that is valid LAS, it just carries no image.
+    n_azimuth = len(rows[0]) - 1
+    # An RGB-packed OTV cell ("R.G.B") has two dots; an ATV amplitude has <= 1,
+    # and so does a null sentinel -- hence scanning more than one row.
+    data_type = DataType.ATV
+    for fields in rows:
+        if any(cell.strip().count(".") >= 2 for cell in fields[1:]):
+            data_type = DataType.OTV
+            break
 
     return LasHeader(
         start_depth=float(keys["STRT"]),
@@ -163,6 +257,7 @@ def read_las_header(path: str | Path) -> LasHeader:
         n_azimuth=n_azimuth,
         first_data_line=marker_line,
         version=keys.get("VERS", ""),
+        curves=curves,
     )
 
 
@@ -184,6 +279,11 @@ def _read_atv_data(df: pl.DataFrame, header: LasHeader) -> np.ndarray:
         .to_numpy()
         .astype(np.float32, copy=False)
     )
+    if not data.flags.writeable:
+        # A single-value-column frame comes back as a zero-copy, read-only view
+        # of its Arrow buffer. LAS 2.0 curve files (one curve per file) take
+        # that path, so the null masking below would raise without this copy.
+        data = data.copy()
     if not np.isnan(header.null_value):
         data[data == np.float32(header.null_value)] = np.nan
     return data
@@ -192,23 +292,84 @@ def _read_atv_data(df: pl.DataFrame, header: LasHeader) -> np.ndarray:
 def _read_otv_data(df: pl.DataFrame, header: LasHeader) -> np.ndarray:
     """Convert the "R.G.B" string columns of an OTV data frame to a uint8 image.
 
+    Rows the camera did not acquire hold the null sentinel (``-99999.0`` in the
+    Bedretto logs) in every azimuth cell instead of a colour. Such a cell splits
+    into fewer than three parts and cannot be cast to uint8, so it is detected
+    structurally — a missing second or third part — and mapped to white
+    ``(255, 255, 255)``, matching how :mod:`deeplogger.dlis_reader` surfaces an
+    absent OTV sample. A ``uint8`` image cannot carry a NaN.
+
     Args:
         df: Data frame whose columns are the raw string fields (depth first);
             each azimuth cell is a dot-packed RGB triplet such as "131.120.46".
         header: Parsed header, used for the azimuth count.
 
     Returns:
-        RGB array of shape (N, n_azimuth, 3), dtype uint8.
+        RGB array of shape (N, n_azimuth, 3), dtype uint8, with null rows white.
     """
     exprs = []
+    white = pl.lit(255, dtype=pl.UInt8)
     for i, col in enumerate(df.columns[1:]):
         rgb = pl.col(col).str.split_exact(".", 2)  # -> struct(field_0, field_1, field_2)
-        exprs.append(rgb.struct.field("field_0").cast(pl.UInt8).alias(f"c{i}_r"))
-        exprs.append(rgb.struct.field("field_1").cast(pl.UInt8).alias(f"c{i}_g"))
-        exprs.append(rgb.struct.field("field_2").cast(pl.UInt8).alias(f"c{i}_b"))
+        parts = [rgb.struct.field(f"field_{j}") for j in range(3)]
+        # Anything short of a full R.G.B triplet is the null sentinel, not a colour.
+        absent = parts[1].is_null() | parts[2].is_null()
+        for j, part in enumerate(parts):
+            exprs.append(
+                pl.when(absent)
+                .then(white)
+                .otherwise(part.cast(pl.UInt8, strict=False).fill_null(255))
+                .alias(f"c{i}_{j}")
+            )
     flat = df.select(exprs).to_numpy().astype(np.uint8, copy=False)
     # Columns are laid out r,g,b per azimuth, in azimuth order -> (N, n_az, 3).
     return flat.reshape(flat.shape[0], header.n_azimuth, 3)
+
+
+def _read_whitespace_frame(
+    path: Path, skip_rows: int, n_rows: int | None
+) -> pl.DataFrame | None:
+    """Read a whitespace-separated LAS data section into a string DataFrame.
+
+    LAS 2.0 pads fields with arbitrary runs of spaces, which polars cannot
+    express as a single-character separator. The wanted lines are re-joined with
+    single spaces and parsed from memory. Only curve-sized files take this path;
+    the multi-gigabyte LAS 3.0 image logs are comma-delimited and stream
+    straight through polars.
+
+    Args:
+        path: Path to the ``.las`` file.
+        skip_rows: Number of leading lines to skip, up to and including the
+            data-section marker.
+        n_rows: Maximum number of data rows to read, or None for all.
+
+    Returns:
+        A string DataFrame of the data rows, or None if the slice falls past the
+        end of the data section.
+    """
+    lines: list[str] = []
+    # newline="\n" so the skipped-line count matches first_data_line, which is
+    # itself an LF-line number (see read_las_header).
+    with open(path, encoding="utf-8", errors="ignore", newline="\n") as f:
+        for _ in range(skip_rows):
+            if next(f, None) is None:
+                return None
+        for line in f:
+            if n_rows is not None and len(lines) >= n_rows:
+                break
+            stripped = line.strip()
+            if stripped.startswith("~"):
+                break  # a following section terminates the data body
+            if stripped:
+                lines.append(" ".join(stripped.split()))
+    if not lines:
+        return None
+    return pl.read_csv(
+        io.StringIO("\n".join(lines)),
+        has_header=False,
+        separator=" ",
+        infer_schema_length=0,  # read every column as a string
+    )
 
 
 def read_las_data(
@@ -224,7 +385,7 @@ def read_las_data(
     OTV cells must be split on "." regardless.
 
     Args:
-        path: Path to a ``.las`` file in CWLS LAS 3.0 format.
+        path: Path to a ``.las`` file in CWLS LAS 3.0 or 2.0 format.
         header: A precomputed LasHeader to avoid re-parsing; read from ``path``
             if None.
         row_slice: Half-open ``(start, stop)`` row indices into the data section
@@ -235,7 +396,7 @@ def read_las_data(
           - ``depth``: float64 array of shape (N,), the real depth column.
           - ``data``: for ATV, a float32 array of shape (N, n_azimuth) with the
             null sentinel mapped to NaN; for OTV, a uint8 array of shape
-            (N, n_azimuth, 3).
+            (N, n_azimuth, 3) with null rows white.
 
     Raises:
         FileNotFoundError: If the file does not exist.
@@ -266,14 +427,17 @@ def read_las_data(
         n_rows = None
 
     try:
-        df = pl.read_csv(
-            path,
-            has_header=False,
-            separator=header.delimiter,
-            skip_rows=skip_rows,
-            n_rows=n_rows,
-            infer_schema_length=0,  # read every column as a string
-        )
+        if header.delimiter.isspace():
+            df = _read_whitespace_frame(path, skip_rows, n_rows)
+        else:
+            df = pl.read_csv(
+                path,
+                has_header=False,
+                separator=header.delimiter,
+                skip_rows=skip_rows,
+                n_rows=n_rows,
+                infer_schema_length=0,  # read every column as a string
+            )
     except pl.exceptions.NoDataError:
         df = None  # the requested slice falls past the end of the data section
     except pl.exceptions.PolarsError as exc:  # ragged/corrupt data section
@@ -291,6 +455,9 @@ def read_las_data(
         )
 
     depth = df[df.columns[0]].str.strip_chars().cast(pl.Float64).to_numpy()
+    if header.n_azimuth == 0:
+        # Depth-only export: a valid LAS file with no value curve to return.
+        return depth, np.empty((depth.shape[0], 0), dtype=np.float32)
     if header.data_type is DataType.OTV:
         return depth, _read_otv_data(df, header)
     return depth, _read_atv_data(df, header)
@@ -380,19 +547,27 @@ class BoreholeLog:
 
         Reads only the first column of the data section, so it touches the file
         once per log. Needed for coordinate mapping and ``n_rows``.
+
+        For a delimited (LAS 3.0) log only the first column is parsed. A
+        whitespace-separated (LAS 2.0) log has no fixed field offsets to select
+        on, so the data section is read whole and the depth column kept; those
+        files are curve-sized, so the cost is of the same order.
         """
         if self._depth_vector is None:
-            df = pl.read_csv(
-                self.path,
-                has_header=False,
-                separator=self.header.delimiter,
-                skip_rows=self.header.first_data_line,
-                columns=[0],
-                infer_schema_length=0,
-            )
-            self._depth_vector = (
-                df[df.columns[0]].str.strip_chars().cast(pl.Float64).to_numpy()
-            )
+            if self.header.delimiter.isspace():
+                self._depth_vector = read_las_data(self.path, header=self.header)[0]
+            else:
+                df = pl.read_csv(
+                    self.path,
+                    has_header=False,
+                    separator=self.header.delimiter,
+                    skip_rows=self.header.first_data_line,
+                    columns=[0],
+                    infer_schema_length=0,
+                )
+                self._depth_vector = (
+                    df[df.columns[0]].str.strip_chars().cast(pl.Float64).to_numpy()
+                )
         return self._depth_vector
 
     @property

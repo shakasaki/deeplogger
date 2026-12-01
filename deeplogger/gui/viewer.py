@@ -74,8 +74,18 @@ class LogViewer(QtWidgets.QWidget):
         self._diameter = attrs.get("diameter")  # carried through on save
         self._source_path = None  # set by from_zarr; seeds the save dialog dir
         self._svd_removed = 0  # components currently destriped (provenance on save)
+        self._raw_cache = None  # full-res level 0, loaded only if SVD is used
         self._start = float(self._depth[0])
         self._stop = float(self._depth[-1])
+        if self._start > self._stop:
+            # The pyramid, the depth axis and _nearest_row all assume depth
+            # increases with the row index. A descending cache means it was
+            # built before the reader normalised up-pass logs at this boundary.
+            raise ValueError(
+                "this zarr cache has a depth-descending axis; delete the "
+                ".cache directory and reopen the source log to rebuild it "
+                "depth-ascending"
+            )
         self._factor = int(attrs.get("factor", 2))
         self._min_rows = 2048  # pyramid coarsest target (matches the default build)
         self._updating = False  # guards against range-change feedback loops
@@ -111,7 +121,6 @@ class LogViewer(QtWidgets.QWidget):
 
         # Clean colorbar (two contrast handles) + colormap + SVD, for ATV only.
         if self._is_atv:
-            self._raw = np.asarray(self._levels[0][:])  # full-res, for processing
             self._cbar = pg.ColorBarItem(colorMap=_get_colormap(_DEFAULT_COLORMAP))
             self._cbar.setImageItem(self._img)
             glw.addItem(self._cbar)
@@ -133,6 +142,19 @@ class LogViewer(QtWidgets.QWidget):
         viewer = cls(levels, depth, attrs, parent=parent)
         viewer._source_path = Path(store_path)
         return viewer
+
+    @property
+    def _raw(self) -> np.ndarray:
+        """Full-resolution level 0, materialised on first use only.
+
+        Loading it eagerly at open time would defeat the windowed reads that
+        keep scrolling fluid on multi-gigabyte logs. The SVD control is the only
+        consumer, and destriping is inherently a whole-log operation, so the
+        cost is paid only when the user actually asks for it.
+        """
+        if self._raw_cache is None:
+            self._raw_cache = np.asarray(self._levels[0][:])
+        return self._raw_cache
 
     # --- controls ----------------------------------------------------------
 
@@ -162,7 +184,8 @@ class LogViewer(QtWidgets.QWidget):
         bar.addSpacing(16)
         bar.addWidget(QtWidgets.QLabel("Remove SVD:"))
         self._svd_box = QtWidgets.QSpinBox()
-        self._svd_box.setRange(0, min(20, min(self._raw.shape)))
+        # Shape only, so the range needs no full-resolution load.
+        self._svd_box.setRange(0, min(20, min(self._levels[0].shape)))
         self._svd_box.setValue(0)
         self._svd_box.setToolTip(
             "Number of dominant SVD components to remove (suppresses vertical stripes)"
@@ -403,37 +426,38 @@ class LogViewer(QtWidgets.QWidget):
 
 
 def open_viewer(path: str | Path) -> "LogViewer":
-    """Build and show a browse viewer for a ``.zarr`` cache or ``.las`` file.
+    """Build and show a browse viewer for a ``.zarr`` cache, ``.las`` or ``.dlis``.
 
     Does **not** start an event loop — the caller is responsible for running
     one (or already has one running). This lets the launcher open a viewer from
     inside its single application loop without nesting ``exec()`` calls.
 
-    A ``.las`` file is converted to a cached pyramid (under ``<dir>/.cache``)
-    before viewing; a ``.zarr`` path is opened directly.
+    A ``.las`` or ``.dlis`` log is converted to a cached pyramid (under
+    ``<dir>/.cache``) before viewing, with the reader chosen by extension (see
+    :func:`deeplogger.log_io.open_log`); a ``.zarr`` path is opened directly.
 
     Args:
-        path: Path to a ``.las`` log or a ``.zarr`` pyramid.
+        path: Path to a ``.las``/``.dlis`` log or a ``.zarr`` pyramid.
 
     Returns:
         The shown :class:`LogViewer`. Keep a reference so it is not garbage
         collected while displayed.
     """
     path = Path(path)
-    if path.suffix == ".las":
-        from deeplogger.las_reader import BoreholeLog
+    if path.suffix.lower() in (".las", ".dlis"):
+        from deeplogger.log_io import open_log
 
         # Reuse a prior conversion: re-pyramiding a multi-GB log on every open
         # blocks the UI for minutes and reads as a "stuck" data load. The cache
         # path is deterministic (see BoreholeLog.to_zarr); delete it to force a
-        # rebuild after the source LAS changes.
+        # rebuild after the source log changes.
         cache = path.parent / ".cache" / f"{path.stem}.zarr"
         if cache.exists():
             store = cache
         else:
             QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
             try:
-                store = BoreholeLog.open(path).to_zarr(path.parent / ".cache")
+                store = open_log(path).to_zarr(path.parent / ".cache")
             finally:
                 QtWidgets.QApplication.restoreOverrideCursor()
     else:
@@ -453,7 +477,7 @@ def launch_viewer(path: str | Path) -> None:
     inside its own loop — see ``launcher.launch``.
 
     Args:
-        path: Path to a ``.las`` log or a ``.zarr`` pyramid.
+        path: Path to a ``.las``/``.dlis`` log or a ``.zarr`` pyramid.
     """
     app = pg.mkQApp("DeepLogger viewer")  # noqa: F841 (keeps the app alive)
     viewer = open_viewer(path)  # noqa: F841 (kept alive for the loop's duration)

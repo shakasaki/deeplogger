@@ -1,8 +1,10 @@
 import pandas as pd
 import torch as pt
+import matplotlib.pyplot as plt
+import numpy as np
 from deeplogger import DATA_DIR, OUTPUT_DIR
 from deeplogger.common_helpers import create_directory
-from deeplogger.importLASv3 import *
+from deeplogger.las_reader import BoreholeLog
 from deeplogger.image_processing import *
 from skimage.transform import resize
 import os
@@ -52,7 +54,8 @@ path_to_data = path_to_folders + os.sep + current_borehole + os.sep
 current_depth_correction = depth_correction[index]
 
 # Then, we define the depth vector and the first data line of the file, the depth resolution and the number of snippets
-depth_vector, first_dataline = get_depth_only(file_name=file_name, data_path=path_to_data)
+log = BoreholeLog.open(path_to_data + file_name)
+depth_vector = log.depth_vector
 corrected_depth_vector = depth_vector - current_depth_correction
 depth_resolution = np.mean(np.abs(np.diff(corrected_depth_vector)))
 image_size = (image_rows, 360)
