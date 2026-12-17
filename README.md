@@ -92,3 +92,10 @@ Legacy Streamlit GUI (being retired): `streamlit run app.py`.
 ```bash
 pytest test/
 ```
+
+## License
+
+Released under the **GNU Lesser General Public License v3.0 or later** (see
+[`LICENSE`](LICENSE)). Modifications, particularly for scientific or
+educational use, are warmly encouraged — please contribute them back via pull
+request.

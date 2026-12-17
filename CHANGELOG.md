@@ -6,6 +6,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). This log also se
 
 ## [Unreleased]
 
+### Added (2026-12-17 — licence)
+
+- **`LICENSE`: GNU LGPL v3.0** (full text), matching `license = "LGPL-3.0-or-later"` in
+  `pyproject.toml` and the licence of `general-model` and `georadar-data-processing`. README
+  gets a License section. Why: deeplogger is listed as know-how in WaveSense's ETH spin-off
+  letter with the note that it will be released under LGPL-3; this makes the licence explicit.
+
 ### Changed (2026-12-01 — legacy reader retired, extension dispatch, viewer LOD confirmed)
 
 - **Removed `deeplogger/importLASv3.py`** (legacy pandas LAS reader). It dropped
